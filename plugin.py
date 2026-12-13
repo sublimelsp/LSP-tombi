@@ -18,6 +18,11 @@ from LSP.plugin import uri_from_view
 from LSP.plugin import uri_handler
 from LSP.plugin import WorkspaceFolder
 from LSP.protocol import DocumentUri
+from lsp_utils import download_and_extract_github_asset
+from lsp_utils import InstallDirectory
+from lsp_utils import PlatformAssets
+from lsp_utils import select_platform_asset
+from lsp_utils import UnsupportedPlatformError
 from pathlib import Path
 from typing import Any
 from typing import ClassVar
@@ -25,16 +30,11 @@ from typing import List
 from typing import TypedDict
 from typing_extensions import NotRequired
 from typing_extensions import override
-import shutil
 import sublime
-import tarfile
-import tempfile
-import urllib.request
-import zipfile
 
 VERSION = '1.5.10'
-DOWNLOAD_URL = 'https://github.com/tombi-toml/tombi/releases/download/v{version}/{archive}'
-TARGETS = {
+REPOSITORY = 'tombi-toml/tombi'
+TARGETS: PlatformAssets = {
     'linux-arm64': 'aarch64-unknown-linux-musl',
     'linux-x64': 'x86_64-unknown-linux-musl',
     'osx-arm64': 'aarch64-apple-darwin',
@@ -111,28 +111,26 @@ class LspTombiPlugin(LspPlugin):
 
     @classmethod
     def _install_managed_binary(cls) -> Path:
-        server_dir = cls.plugin_storage_path / 'server'
-        binary_path = server_dir / BINARY_NAME
-        version_file = server_dir / 'VERSION'
-        if binary_path.is_file() and version_file.is_file() and version_file.read_text().strip() == VERSION:
-            return binary_path
-        target = TARGETS.get(f'{sublime.platform()}-{sublime.arch()}')
-        if not target:
-            raise PluginStartError('Prebuilt tombi binary is not available for this system.')
+        try:
+            target = select_platform_asset(TARGETS)
+        except UnsupportedPlatformError:
+            raise PluginStartError('Prebuilt tombi binary is not available for this system.') from None
         archive = f'tombi-cli-{VERSION}-{target}.{"zip" if IS_WINDOWS else "tar.gz"}'
-        cls.plugin_storage_path.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=str(cls.plugin_storage_path)) as tmp:
-            archive_path = Path(tmp, archive)
-            with urllib.request.urlopen(DOWNLOAD_URL.format(version=VERSION, archive=archive)) as response:
-                with open(archive_path, 'wb') as f:
-                    shutil.copyfileobj(response, f)
-            staging_dir = Path(tmp, 'server')
-            staging_dir.mkdir()
-            _extract_binary(archive_path, staging_dir / BINARY_NAME)
-            (staging_dir / 'VERSION').write_text(VERSION)
-            shutil.rmtree(server_dir, ignore_errors=True)
-            shutil.move(str(staging_dir), str(server_dir))
-        return binary_path
+        storage_path = cls.plugin_storage_path
+        install_dir = InstallDirectory(
+            storage_path,
+            'server',
+            VERSION,
+            archive,
+            # unversioned directory used by previous releases
+            legacy_dirs=[storage_path / 'server'],
+        )
+        server_dir = install_dir.install(
+            lambda path: download_and_extract_github_asset(
+                REPOSITORY, f'v{VERSION}', archive, path, executables=[BINARY_NAME]
+            )
+        )
+        return server_dir / BINARY_NAME
 
     @override
     def on_server_response_async(self, response: ServerResponse) -> None:
@@ -174,23 +172,6 @@ class LspTombiPlugin(LspPlugin):
         view.set_scratch(True)
         view.set_read_only(True)
         return view.sheet()
-
-
-def _extract_binary(archive_path: Path, destination: Path) -> None:
-    # Extract only the executable so that no other archive member touches the file system.
-    if archive_path.suffix == '.zip':
-        with zipfile.ZipFile(archive_path) as zf:
-            member = next(name for name in zf.namelist() if name.rsplit('/', 1)[-1] == BINARY_NAME)
-            with zf.open(member) as src, open(destination, 'wb') as dst:
-                shutil.copyfileobj(src, dst)
-    else:
-        with tarfile.open(archive_path, 'r:gz') as tf:
-            info = next(m for m in tf.getmembers() if m.isfile() and m.name.rsplit('/', 1)[-1] == BINARY_NAME)
-            src = tf.extractfile(info)
-            assert src
-            with src, open(destination, 'wb') as dst:
-                shutil.copyfileobj(src, dst)
-        destination.chmod(0o755)
 
 
 class LspTombiSelectSchemaCommand(LspTextCommand):
